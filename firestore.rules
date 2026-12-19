@@ -1,0 +1,242 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (SAFESPOT Kuala Kangsar). Prototype: review before wide release.
+// ===============================================================
+//
+// Enforce App Check for Cloud Firestore in Firebase Console -> App Check -> APIs
+// (not via request.app in Firestore Security Rules). Admin rights come only from the
+// custom claim admin == true, set with the Admin SDK in a trusted environment.
+//
+// Collection: locations
+// Document ID: ^L[0-9]{1,6}$ (for example L01, L16). The 'id' field equals the document ID.
+// Fields:
+//   - id: string (required, equals document ID)
+//   - name: string (required, 1-160)
+//   - category: string (required, one of the seven app categories)
+//   - address: string (required, 1-500)
+//   - latitude, longitude: number inside the Kuala Kangsar envelope; null allowed for admin records
+//   - safetyScore: number 1-5 equal to the indicator average (public); null allowed for admin records
+//   - indicatorScores: map of the ten indicator keys; whole numbers 1-5 (public), null allowed for admin records
+//   - indicatorDetails: map of the ten indicator keys, strings, 10000 characters in total
+//   - facilities: list of up to 12 strings, 720 characters in total
+//   - assessmentNotes: string up to 4000
+//   - photographs: list of up to 6 { url, caption }; public URLs must be Firebase Storage
+//     files under locations/ (admin seed records also use /photos/ paths)
+//   - status: 'pending' | 'approved' (public creates are always 'pending')
+//   - verificationStatus: 'simulated' | 'provided' | 'verified' (public creates are always 'simulated')
+//   - assessmentStatus: 'scored' | 'incomplete' | 'user-provided' | 'field-verified' | 'narrative-only'
+//   - dataSource: string 1-300
+//   - lastCheckedAt: 'YYYY-MM-DD' (public); string up to 32 for admin records, '' when unknown
+//   - createdAt: timestamp, request time on public create, immutable afterwards
+//   - lastUpdatedAt: timestamp (request time on public create); '' allowed on seed records
+//   - assessmentRevision: number (admin seed records only)
+//   - fulfilledIndicators: optional; null, or (admins only) a list of up to 10 codes I01-I10
+//   - iso7010Signs: optional list of up to 5 ISO 7010 codes (education only, no score effect)
+//   - indicatorSource: optional, 'icon_count' | 'legacy_score'
+// Reads: approved records for everyone with App Check; pending records for admins only.
+//
+// Collection: condition_reports
+// Document ID: ^R[0-9]{10,16}$. The 'id' field equals the document ID.
+// Fields: id, locationId (an existing location), locationName (string up to 160),
+//         reportType ('access' | 'flood' | 'operations' | 'other'), details (string 1-1000),
+//         status ('pending' on create; admins move it to 'accepted' or 'rejected'),
+//         submittedAt (ISO string up to 40), reviewedAt (admin only, ISO string up to 40).
+//
+// Collection: literacy_assessments: no access (results stay in the browser).
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Helpers ----------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && request.auth.token.admin == true;
+    }
+
+    function hasValidAppCheck() {
+      // App Check dikuatkuasakan melalui Firebase Console -> App Check -> APIs -> Cloud Firestore
+      return true;
+    }
+
+    function shortText(value, maxLen) {
+      return value is string && value.size() <= maxLen;
+    }
+
+    function requiredText(value, maxLen) {
+      return value is string && value.size() > 0 && value.size() <= maxLen;
+    }
+
+    function inArea(lat, lng) {
+      return lat is number && lng is number
+        && lat >= 4.58 && lat <= 4.86
+        && lng >= 100.78 && lng <= 101.08;
+    }
+
+    function indicatorKeys() {
+      return ['lighting', 'visibility', 'accessibility', 'facilities', 'landscapeCondition',
+              'shelter', 'trafficSafety', 'signage', 'emergencyAccessibility', 'humanPresence'];
+    }
+
+    // Scores are whole numbers 1-5 (admin seed records may hold null). One hasOnly keeps the
+    // whole check well under the 1000-expression limit per request.
+    function validScores(s, allowed) {
+      return s is map
+        && s.keys().hasOnly(indicatorKeys())
+        && s.keys().size() == 10
+        && s.values().hasOnly(allowed);
+    }
+
+    function scoreAverage(s) {
+      return (s.lighting + s.visibility + s.accessibility + s.facilities + s.landscapeCondition
+        + s.shelter + s.trafficSafety + s.signage + s.emergencyAccessibility + s.humanPresence) / 10;
+    }
+
+    function validDetails(m) {
+      return m is map
+        && m.keys().hasOnly(indicatorKeys())
+        && m.values().join('').size() <= 10000;
+    }
+
+    function validFacilities(items) {
+      return items is list && items.size() <= 12 && items.join('').size() <= 720;
+    }
+
+    function photoOk(items, i, storageOnly) {
+      return items.size() <= i || (
+        items[i] is map
+        && items[i].keys().hasOnly(['url', 'caption'])
+        && shortText(items[i].url, 1000)
+        && shortText(items[i].caption, 160)
+        && (!storageOnly || items[i].url.matches('^https://firebasestorage[.]googleapis[.]com/v0/b/[^/]+/o/locations%2F.*'))
+      );
+    }
+
+    function validPhotos(items, storageOnly) {
+      return items is list && items.size() <= 6
+        && photoOk(items, 0, storageOnly) && photoOk(items, 1, storageOnly) && photoOk(items, 2, storageOnly)
+        && photoOk(items, 3, storageOnly) && photoOk(items, 4, storageOnly) && photoOk(items, 5, storageOnly);
+    }
+
+    function locationFields() {
+      return ['id', 'name', 'category', 'address', 'latitude', 'longitude', 'safetyScore',
+              'indicatorScores', 'indicatorDetails', 'facilities', 'assessmentNotes', 'photographs',
+              'status', 'verificationStatus', 'dataSource', 'lastCheckedAt', 'createdAt',
+              'lastUpdatedAt', 'assessmentStatus'];
+    }
+
+    function symbolFields() {
+      return ['fulfilledIndicators', 'iso7010Signs', 'indicatorSource'];
+    }
+
+    // Icon-count fields. Only admins may record fulfilled indicators; the public cannot self-certify.
+    function validSymbols(d, allowIcons) {
+      return (!('fulfilledIndicators' in d) || d.fulfilledIndicators == null
+              || (allowIcons && d.fulfilledIndicators is list && d.fulfilledIndicators.size() <= 10
+                  && d.fulfilledIndicators.hasOnly(['I01', 'I02', 'I03', 'I04', 'I05', 'I06', 'I07', 'I08', 'I09', 'I10'])))
+        && (!('iso7010Signs' in d)
+            || (d.iso7010Signs is list && d.iso7010Signs.size() <= 5
+                && d.iso7010Signs.hasOnly(['P002', 'P003', 'W021', 'F001', 'E002'])))
+        && (!('indicatorSource' in d) || d.indicatorSource in ['icon_count', 'legacy_score']);
+    }
+
+    // Shape shared by every location record, whoever writes it.
+    function isValidLocationShape(d, locationId) {
+      return locationId.matches('^L[0-9]{1,6}$')
+        && d.keys().hasAll(locationFields())
+        && d.id == locationId
+        && requiredText(d.name, 160)
+        && d.category in ['Stesen Minyak', 'Kawasan Rehat & Rawat (R&R)', 'Hentian Sebelah', 'Taman Rekreasi',
+                          'Kawasan Lapang Awam', 'Kawasan Komersial Awam', 'Stesen Pengangkutan Awam']
+        && requiredText(d.address, 500)
+        && validDetails(d.indicatorDetails)
+        && validFacilities(d.facilities)
+        && shortText(d.assessmentNotes, 4000)
+        && requiredText(d.dataSource, 300)
+        && d.status in ['pending', 'approved']
+        && d.verificationStatus in ['simulated', 'provided', 'verified']
+        && d.assessmentStatus in ['scored', 'incomplete', 'user-provided', 'field-verified', 'narrative-only']
+        && d.createdAt is timestamp;
+    }
+
+    // Public submissions: pending, unverified, fully scored, in the service area, server timestamps.
+    function isValidPublicLocation(d, locationId) {
+      return isValidLocationShape(d, locationId)
+        && d.keys().hasOnly(locationFields().concat(symbolFields()))
+        && validSymbols(d, false)
+        && d.status == 'pending'
+        && d.verificationStatus == 'simulated'
+        && d.assessmentStatus == 'scored'
+        && validScores(d.indicatorScores, [1, 2, 3, 4, 5])
+        && d.safetyScore is number
+        && math.abs(d.safetyScore - scoreAverage(d.indicatorScores)) <= 0.051
+        && inArea(d.latitude, d.longitude)
+        && validPhotos(d.photographs, true)
+        && d.lastCheckedAt is string && d.lastCheckedAt.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && d.createdAt == request.time
+        && d.lastUpdatedAt == request.time;
+    }
+
+    // Admin records (including seeds): looser on scores and coordinates, still bounded.
+    function isValidAdminLocation(d, locationId) {
+      return isValidLocationShape(d, locationId)
+        && d.keys().hasOnly(locationFields().concat(['assessmentRevision']).concat(symbolFields()))
+        && validSymbols(d, true)
+        && validScores(d.indicatorScores, [1, 2, 3, 4, 5, null])
+        && (d.safetyScore == null || (d.safetyScore is number && d.safetyScore >= 1 && d.safetyScore <= 5))
+        && ((d.latitude == null && d.longitude == null) || inArea(d.latitude, d.longitude))
+        && validPhotos(d.photographs, false)
+        && shortText(d.lastCheckedAt, 32)
+        && (d.lastUpdatedAt == '' || d.lastUpdatedAt is timestamp)
+        && (!('assessmentRevision' in d) || d.assessmentRevision is int);
+    }
+
+    function isValidNewReport(d, reportId) {
+      return reportId.matches('^R[0-9]{10,16}$')
+        && d.keys().hasOnly(['id', 'locationId', 'locationName', 'reportType', 'details', 'status', 'submittedAt'])
+        && d.keys().hasAll(['id', 'locationId', 'locationName', 'reportType', 'details', 'status', 'submittedAt'])
+        && d.id == reportId
+        && d.status == 'pending'
+        && d.locationId is string && d.locationId.matches('^L[0-9]{1,6}$')
+        && exists(/databases/$(database)/documents/locations/$(d.locationId))
+        && shortText(d.locationName, 160)
+        && d.reportType in ['access', 'flood', 'operations', 'other']
+        && requiredText(d.details, 1000)
+        && requiredText(d.submittedAt, 40);
+    }
+
+    // ---------- Collections ----------
+    match /locations/{locationId} {
+      // The public map queries with where('status', '==', 'approved').
+      allow read: if hasValidAppCheck() && (resource.data.status == 'approved' || isAdmin());
+      allow create: if hasValidAppCheck()
+        && ((isAdmin() && isValidAdminLocation(request.resource.data, locationId))
+          || (!isAdmin() && isValidPublicLocation(request.resource.data, locationId)));
+      allow update: if hasValidAppCheck() && isAdmin()
+        && isValidAdminLocation(request.resource.data, locationId)
+        && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if hasValidAppCheck() && isAdmin();
+    }
+
+    match /condition_reports/{reportId} {
+      allow create: if hasValidAppCheck() && isValidNewReport(request.resource.data, reportId);
+      allow read, delete: if hasValidAppCheck() && isAdmin();
+      allow update: if hasValidAppCheck() && isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'reviewedAt'])
+        && request.resource.data.status in ['pending', 'accepted', 'rejected']
+        && requiredText(request.resource.data.reviewedAt, 40);
+    }
+
+    match /literacy_assessments/{assessmentId} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

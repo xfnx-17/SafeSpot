@@ -1,0 +1,25 @@
+rules_version = '2';
+
+// Prototype: review before wide release.
+// Photos for public location submissions live at locations/{uid}/{fileName}, written by
+// the uploader's own (anonymous) Firebase Auth account. The app shows them through
+// download URLs; only the uploader and admins can read them through the SDK.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /locations/{uid}/{fileName} {
+      allow read: if request.auth != null
+        && (request.auth.uid == uid || request.auth.token.admin == true);
+      allow create: if request.auth != null
+        && request.auth.uid == uid
+        && fileName.size() <= 160
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+      allow update: if false;
+      allow delete: if request.auth != null && request.auth.token.admin == true;
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
