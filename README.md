@@ -18,3 +18,10 @@ SAFESPOT maps environmental safety indicators at stops in Kuala Kangsar, Perak: 
 
 React 19, Vite 6, Firebase (Firestore, Storage, Auth, App Check, Hosting), Leaflet.
 
+## Run it locally
+
+```
+npm install
+npm run dev
+npm test
+```
