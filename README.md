@@ -23,5 +23,6 @@ React 19, Vite 6, Firebase (Firestore, Storage, Auth, App Check, Hosting), Leafl
 ```
 npm install
 npm run dev
+npm run build
 npm test
 ```
